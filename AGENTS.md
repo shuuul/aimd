@@ -13,6 +13,22 @@ supports document and URL processing and remote inference without MLX.
 - [Performance and accuracy measurements](docs/performance.md)
 - [User-facing usage and supported models](README.md)
 
+## AGENTS.md hierarchy and maintenance
+
+Follow this file and the directory guidance that covers the paths you change.
+Before each commit, review the intended diff and its affected `AGENTS.md` files.
+When layout, commands, architecture, or local rules change, update those files
+and stage them with the related changes. Keep this index current when directory
+instructions are added, moved, or removed.
+
+- [aimd library](crates/aimd/AGENTS.md) covers routing, adapters, and runtime seams.
+- [aimd CLI](crates/aimd-cli/AGENTS.md) covers flags, output, and exit codes.
+- [aimd MCP](crates/aimd-mcp/AGENTS.md) covers tool schemas and stdio behavior.
+- [aimd engine](crates/aimd-engine/AGENTS.md) covers graphs, model parity, and accuracy.
+- [aimd MLX](crates/aimd-mlx/AGENTS.md) covers the C++ shim, device paths, and build setup.
+- [xtask](crates/xtask/AGENTS.md) covers module and spec validators.
+- [Reference scripts](scripts/AGENTS.md) cover golden exporters and corpus generation.
+
 ## Processing contracts
 
 - Keep routing and orchestration in `aimd`. `doc` and `url` are independent
