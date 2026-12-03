@@ -1,7 +1,7 @@
 //! Build script for the `aimd-mlx` C-ABI shim (WS-11a).
 //!
-//! Discovers the brew `mlx` install (formula `mlx`, 0.32.4 bottled; override
-//! with `MLX_PREFIX`), compiles `shim/shim.cpp` against its headers with the
+//! Discovers the brew `mlx` install (override with `MLX_PREFIX`), compiles
+//! `shim/shim.cpp` against its headers with the
 //! `cc` crate, and links `libmlx.dylib`. An rpath to the mlx lib dir is
 //! embedded so test/link products also resolve `libmlx.dylib` and its
 //! `@rpath/libjaccl.dylib` dependency without `DYLD_*` env fiddling; the
@@ -37,7 +37,11 @@ fn main() {
             );
         }
     }
-    // Rebuild when the linked dylib changes (brew upgrades).
+    // Rebuild when the attention API or the linked library changes.
+    println!(
+        "cargo:rerun-if-changed={}",
+        include_dir.join("mlx/fast.h").display()
+    );
     println!("cargo:rerun-if-changed={}", lib.display());
 
     cc::Build::new()

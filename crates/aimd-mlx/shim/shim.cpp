@@ -62,6 +62,23 @@ using mlx::core::array;
 using mlx::core::Dtype;
 using mlx::core::Shape;
 
+// MLX 0.32.5 added a window size before the mask arguments. AIMD supplies
+// its own masks, so the newer API uses the unrestricted window sentinel.
+template <typename Array>
+array full_window_attention(
+    const Array& q, const Array& k, const Array& v, float scale,
+    const std::string& mode = "", std::optional<array> mask = {}) {
+  if constexpr (requires {
+    mlx::core::fast::scaled_dot_product_attention(q, k, v, scale, -1, mode, mask);
+  }) {
+    return mlx::core::fast::scaled_dot_product_attention(
+        q, k, v, scale, -1, mode, std::move(mask));
+  } else {
+    return mlx::core::fast::scaled_dot_product_attention(
+        q, k, v, scale, mode, std::move(mask));
+  }
+}
+
 enum AimdMlxDtype : int32_t {
   AIMD_MLX_F16 = 0,
   AIMD_MLX_BF16 = 1,
@@ -1091,7 +1108,7 @@ array prefill_gather(
     array qt = mx::transpose(
         mx::reshape(mx::take(q_t, mx::reshape(rows_a, {-1}), 1), {H, n, tile, D}),
         {1, 0, 2, 3});
-    array o = mx::fast::scaled_dot_product_attention(
+    array o = full_window_attention(
         qt, gather(k0), gather(v0), scale, "",
         mx::expand_dims(mx::astype(mask, q.dtype()), 1));
     for (int i = 0; i < n; i++) {
@@ -1124,7 +1141,7 @@ array prefill_dense(
   array local = mx::logical_and(
       causal, mx::greater(mx::expand_dims(kpos, 0), mx::subtract(qpos, i32(p.local_window()))));
   array mask = mx::where(local, f32(0.0f), mx::where(causal, base, f32(ninf)));
-  return mx::fast::scaled_dot_product_attention(
+  return full_window_attention(
       q, keys, values, scale, "",
       mx::expand_dims(mx::expand_dims(mx::astype(mask, q.dtype()), 0), 0));
 }
@@ -1784,10 +1801,7 @@ AimdMlxArray* mlx_conv2d(
 
 /// Fused scaled dot product attention `O = softmax(Q @ K.T * scale) @ V`.
 ///
-/// mlx: `MLX_API array scaled_dot_product_attention(const array& queries,
-/// const array& keys, const array& values, const float scale, const
-/// std::string& mask_mode = "", std::optional<array> mask_arr = {}, ...)
-/// (include/mlx/fast.h:52). `mask_mode`: 0 = no mask, 1 = "causal"
+/// Scaled dot-product attention. `mask_mode`: 0 = no mask, 1 = "causal"
 /// (query i attends keys 0..i), 2 = "array" (additive `mask_arr`, requires
 /// the `mask` handle). GQA (queries heads != key/value heads) is handled
 /// internally by mlx, matching `mx.fast.scaled_dot_product_attention`.
@@ -1823,8 +1837,8 @@ AimdMlxArray* mlx_sdpa(
         throw std::invalid_argument(
             "[aimd_mlx] unknown mask_mode " + std::to_string(mask_mode));
     }
-    array out = mlx::core::fast::scaled_dot_product_attention(
-        as_array(q), as_array(k), as_array(v), scale, mode, mask_opt);
+    array out = full_window_attention(
+        as_array(q), as_array(k), as_array(v), scale, mode, std::move(mask_opt));
     return reinterpret_cast<AimdMlxArray*>(new array(std::move(out)));
   });
 }
@@ -2762,7 +2776,7 @@ AimdMlxArray* mlx_sdpa_decode(
         va.strides(3) == 1 && !(gqa_dims && n >= 8192) &&
         std::getenv("MLX_SDPA_BLOCKS") == nullptr;
     if (!two_pass || !plain || g * 32 > 1024) {
-      return wrap(fast::scaled_dot_product_attention(qa, ka, va, scale));
+      return wrap(full_window_attention(qa, ka, va, scale));
     }
     const Dtype t = qa.dtype();
     const array sc = array(scale, mlx::core::float32);
@@ -3229,7 +3243,7 @@ AimdMlxArray* mlx_dash_decode(
     array k = mx::take(as_array(keys), sel[0], 2);
     array v = mx::take(as_array(values), sel[0], 2);
     array mask = mx::expand_dims(mx::astype(sel[1], qa.dtype()), {0, 1, 2});
-    return wrap(mx::fast::scaled_dot_product_attention(qa, k, v, scale, "", mask));
+    return wrap(full_window_attention(qa, k, v, scale, "", mask));
   });
 }
 
