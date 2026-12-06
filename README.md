@@ -164,6 +164,9 @@ aimd [OPTIONS] INPUT_SOURCE
 | `--raw-transcript` | Keep original SRT/VTT subtitle formatting instead of plain text. |
 | `--temp-dir PATH` | Directory for temporary downloads, transcoding, and extraction (env `AIMD_TEMP_DIR`). |
 | `--log-level TEXT` | `DEBUG`, `INFO` (default), `WARNING`, `ERROR`, `CRITICAL`. Logs go to stderr. |
+| `--status` | Print local GPU, ffmpeg, and Hugging Face ASR cache status as JSON and exit. |
+| `--download-model` | Pre-download the selected local ASR model (`--model`, `--precision`) and aligner into the Hugging Face cache (`--format json` for streaming JSONL progress). |
+| `-V, --version` | Show version and exit. |
 | `--asr-base-url`, `--asr-model`, `--asr-api-key` | Remote ASR backend (env `AIMD_ASR_*`). |
 | `--ocr-base-url`, `--ocr-model`, `--ocr-api-key` | Remote OCR backend (env `AIMD_OCR_*`). |
 

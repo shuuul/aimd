@@ -9,7 +9,10 @@ use aimd::output::{
     OutputFormat, PersistError, build_output_text, payload_text, persist_output, resolve_path,
     result_payload, subtitle_text,
 };
-use aimd::{NoHooks, ProcessInput, TaskType, log_debug, log_error, log_info, log_warn};
+use aimd::{
+    DownloadEvent, NoHooks, ProcessInput, TaskType, download_asr_models, local_status, log_debug,
+    log_error, log_info, log_warn,
+};
 
 use crate::args::{Cli, Parsed, USAGE, help_text, parse};
 
@@ -94,6 +97,31 @@ pub fn run(
             let _ = write!(stdout, "{}", help_text());
             return 0;
         }
+        Parsed::Version => {
+            let _ = writeln!(stdout, "aimd {}", env!("CARGO_PKG_VERSION"));
+            return 0;
+        }
+        Parsed::Status => {
+            let status = local_status(rt);
+            let _ = writeln!(stdout, "{}", status.to_json());
+            return 0;
+        }
+        Parsed::DownloadModel {
+            model,
+            precision,
+            format,
+            log_level,
+        } => {
+            return run_download_model(
+                model.as_deref(),
+                precision.as_deref(),
+                format.as_deref(),
+                &log_level,
+                rt,
+                stdout,
+                stderr,
+            );
+        }
         Parsed::Usage {
             message,
             show_usage,
@@ -157,6 +185,69 @@ pub fn run(
         Ok(()) => 0,
         Err(message) => {
             log_error!("{message}");
+            1
+        }
+    }
+}
+
+fn run_download_model(
+    model: Option<&str>,
+    precision: Option<&str>,
+    format: Option<&str>,
+    log_level: &str,
+    rt: &dyn Runtime,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let Some(level) = Level::parse(log_level) else {
+        let _ = writeln!(
+            stderr,
+            "Error: Invalid log level '{log_level}'. Valid levels: {}",
+            LEVEL_NAMES.join(", ")
+        );
+        return 1;
+    };
+    set_level(level);
+    let json_mode = match format.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("markdown") | Some("md") => false,
+        Some("json") => true,
+        Some(_) => {
+            let _ = writeln!(
+                stderr,
+                "Error: Unsupported format for --download-model. Supported formats: markdown, json."
+            );
+            return 1;
+        }
+    };
+    let result = download_asr_models(rt, model, precision, |event| {
+        if json_mode {
+            let _ = writeln!(stdout, "{}", event.to_json());
+            let _ = stdout.flush();
+            return;
+        }
+        match event {
+            DownloadEvent::Start { models } => {
+                for m in models {
+                    let state = if m.cached { "cached" } else { "pending" };
+                    let _ = writeln!(stdout, "Model {}: {state}", m.repo);
+                }
+                let _ = stdout.flush();
+            }
+            DownloadEvent::ModelDone { repo, .. } => {
+                let _ = writeln!(stdout, "Ready: {repo}");
+                let _ = stdout.flush();
+            }
+            DownloadEvent::Done { .. } => {
+                let _ = writeln!(stdout, "All selected ASR models are ready.");
+                let _ = stdout.flush();
+            }
+            DownloadEvent::FileStart { .. } | DownloadEvent::Progress { .. } => {}
+        }
+    });
+    match result {
+        Ok(()) => 0,
+        Err(err) => {
+            log_error!("{}", err.message);
             1
         }
     }

@@ -14,7 +14,7 @@ use aimd_engine::models::unlimited_ocr::pipeline::{
     OcrRequest, PipelineError as OcrPipelineError, UnlimitedOcrPipeline,
 };
 
-use crate::models::{OcrFamily, ocr_family};
+use crate::models::{ALIGNER_MODEL, OcrFamily, ocr_family};
 use crate::{
     AlignedTranscript, AsrFailure, AsrModel, LocalModality, LocatedOcr, OcrFailure, OcrModel,
     System,
@@ -173,9 +173,6 @@ impl<M: OcrModel> OcrModel for Released<M> {
 }
 
 struct NativeAsr(Qwen3AsrPipeline);
-
-/// Forced-aligner checkpoint for transcript timestamps (spec 005).
-pub const ALIGNER_MODEL: &str = "mlx-community/Qwen3-ForcedAligner-0.6B-8bit";
 
 /// The process-wide aligner, loaded on first use; `None` (logged once)
 /// when it cannot be loaded, so transcripts fall back to segment times.

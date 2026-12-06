@@ -34,6 +34,8 @@ pub struct Cli {
     pub log_level: String,
     pub raw_transcript: bool,
     pub temp_dir: Option<String>,
+    pub status: bool,
+    pub download_model: bool,
 }
 
 /// Parse result.
@@ -41,6 +43,14 @@ pub struct Cli {
 pub enum Parsed {
     Run(Box<Cli>),
     Help,
+    Version,
+    Status,
+    DownloadModel {
+        model: Option<String>,
+        precision: Option<String>,
+        format: Option<String>,
+        log_level: String,
+    },
     /// Usage error (exit 2): message and whether to print the usage lines.
     Usage {
         message: String,
@@ -148,6 +158,8 @@ const OPTIONS: &[OptionSpec] = &[
         Kind::Str,
         Some("AIMD_TEMP_DIR"),
     ),
+    ("--status", None, "status", Kind::Flag, None),
+    ("--download-model", None, "download_model", Kind::Flag, None),
 ];
 
 fn usage(message: impl Into<String>) -> Parsed {
@@ -236,6 +248,9 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Parsed {
         if arg == "--help" {
             return Parsed::Help;
         }
+        if arg == "--version" || arg == "-V" {
+            return Parsed::Version;
+        }
         // Split `--opt=value` and `-ovalue`.
         let (name, inline): (String, Option<String>) = if arg.starts_with("--") {
             match arg.split_once('=') {
@@ -264,6 +279,8 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Parsed {
                     "no_context" => cli.no_context = true,
                     "anchors" => cli.anchors = true,
                     "no_anchors" => cli.no_anchors = true,
+                    "status" => cli.status = true,
+                    "download_model" => cli.download_model = true,
                     _ => cli.raw_transcript = true,
                 }
             }
@@ -306,6 +323,32 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Parsed {
         {
             set(&mut cli, field, value);
         }
+    }
+    if cli.status && cli.download_model {
+        return usage("Cannot combine --status and --download-model.");
+    }
+    if cli.status {
+        if !positionals.is_empty() {
+            return usage(format!(
+                "Got unexpected extra argument(s) ({})",
+                positionals.join(" ")
+            ));
+        }
+        return Parsed::Status;
+    }
+    if cli.download_model {
+        if !positionals.is_empty() {
+            return usage(format!(
+                "Got unexpected extra argument(s) ({})",
+                positionals.join(" ")
+            ));
+        }
+        return Parsed::DownloadModel {
+            model: cli.model,
+            precision: cli.precision,
+            format: cli.format,
+            log_level: cli.log_level,
+        };
     }
     let mut positionals = positionals.into_iter();
     let Some(input) = positionals.next() else {
@@ -421,6 +464,15 @@ pub fn help_text() -> String {
             "--temp-dir PATH",
             "Custom temporary directory for intermediate files. Overrides AIMD_TEMP_DIR env var. Useful for sandboxed environments. [env var: AIMD_TEMP_DIR]",
         ),
+        (
+            "--status",
+            "Print local engine capability and Hugging Face ASR cache status as JSON and exit.",
+        ),
+        (
+            "--download-model",
+            "Pre-download the selected local ASR model (--model, --precision) and forced aligner into the Hugging Face cache; pass --format json for streaming JSONL progress.",
+        ),
+        ("-V, --version", "Show version and exit."),
         ("--help", "Show this message and exit."),
     ];
     let mut out = format!(
@@ -569,6 +621,40 @@ mod tests {
             ("Got unexpected extra argument(s) (b)".into(), true)
         );
         assert_eq!(parse(&args(&["x", "--help"]), &no_env), Parsed::Help);
+        assert_eq!(parse(&args(&["--version"]), &no_env), Parsed::Version);
+        assert_eq!(parse(&args(&["-V"]), &no_env), Parsed::Version);
+        assert_eq!(parse(&args(&["--status"]), &no_env), Parsed::Status);
+        assert_eq!(
+            parse(
+                &args(&[
+                    "--download-model",
+                    "--model",
+                    "qwen3-asr-0.6b",
+                    "--precision",
+                    "6bit",
+                    "--format",
+                    "json"
+                ]),
+                &no_env
+            ),
+            Parsed::DownloadModel {
+                model: Some("qwen3-asr-0.6b".into()),
+                precision: Some("6bit".into()),
+                format: Some("json".into()),
+                log_level: "INFO".into(),
+            }
+        );
+        assert_eq!(
+            err(&["--status", "--download-model"]),
+            ("Cannot combine --status and --download-model.".into(), true)
+        );
+        assert_eq!(
+            err(&["--status", "extra.wav"]),
+            ("Got unexpected extra argument(s) (extra.wav)".into(), true)
+        );
         assert!(help_text().contains("--cookies-from-browser TEXT"));
+        assert!(help_text().contains("--status"));
+        assert!(help_text().contains("--download-model"));
+        assert!(help_text().contains("-V, --version"));
     }
 }

@@ -19,6 +19,15 @@ pub const MLX_AUDIO_MODELS: [&str; 8] = [
     "mlx-community/Qwen3-ASR-0.6B-bf16",
 ];
 
+/// Supported native ASR model aliases (default first).
+pub const ASR_MODEL_ALIASES: [&str; 2] = ["qwen3-asr-1.7b", "qwen3-asr-0.6b"];
+
+/// Supported quantized ASR precisions (default first).
+pub const ASR_PRECISIONS: [&str; 3] = ["4bit", "6bit", "8bit"];
+
+/// Forced-aligner checkpoint for transcript timestamps (spec 005).
+pub const ALIGNER_MODEL: &str = "mlx-community/Qwen3-ForcedAligner-0.6B-8bit";
+
 /// `TRANSFORMERS_ASR_MODELS` (CUDA-only in Python).
 pub const TRANSFORMERS_ASR_MODELS: [&str; 4] = [
     "Qwen/Qwen3-ASR-1.7B-hf",

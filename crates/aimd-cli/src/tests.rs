@@ -390,6 +390,10 @@ fn error_exits_and_messages() {
     assert_eq!(o.code, 0);
     assert!(o.stdout.starts_with("Usage: aimd [OPTIONS] {input_source}"));
 
+    let o = invoke(&["--version"], &rt);
+    assert_eq!(o.code, 0);
+    assert_eq!(o.stdout, format!("aimd {}\n", env!("CARGO_PKG_VERSION")));
+
     let dir = scratch("tempdir");
     let tmp = dir.join("t/nested");
     let o = invoke(&["nofile.wav", "--temp-dir", &tmp.to_string_lossy()], &rt);
@@ -414,4 +418,120 @@ fn dotenv_parsing() {
             ("AIMD_C".to_string(), "q # kept".to_string()),
         ]
     );
+}
+
+#[test]
+fn status_and_download_model_cli_paths() {
+    struct EnvFake {
+        cache: PathBuf,
+        endpoint: Option<String>,
+    }
+    impl aimd::System for EnvFake {
+        fn env_os(&self, key: &str) -> Option<std::ffi::OsString> {
+            match key {
+                "HF_HUB_CACHE" => Some(self.cache.as_os_str().to_owned()),
+                "HF_ENDPOINT" => self.endpoint.as_ref().map(std::ffi::OsString::from),
+                _ => None,
+            }
+        }
+        fn which(&self, program: &str) -> Option<PathBuf> {
+            (program == "ffmpeg").then(|| PathBuf::from("/usr/bin/ffmpeg"))
+        }
+    }
+    impl Runtime for EnvFake {
+        fn preflight_local(&self, _: LocalModality) -> Result<()> {
+            Ok(())
+        }
+        fn load_asr(&self, _: &str) -> Result<Arc<dyn AsrModel>> {
+            unreachable!()
+        }
+        fn load_ocr(&self, _: &str) -> Result<Arc<dyn OcrModel>> {
+            unreachable!()
+        }
+    }
+
+    let dir = scratch("status-dl");
+    let rt = EnvFake {
+        cache: dir.join("hf"),
+        endpoint: None,
+    };
+    let args_vec = vec!["--status".to_string()];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (code, _) = capture(|| run(&args_vec, &|_| None, &rt, &mut out, &mut err));
+    assert_eq!(code, 0);
+    let payload: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(payload["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(payload["gpu_available"], true);
+    assert_eq!(payload["ffmpeg_available"], true);
+    assert_eq!(payload["asr"]["models"].as_array().unwrap().len(), 6);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for _ in 0..8 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("");
+            let (ct, body): (&str, Vec<u8>) = if path.contains("/api/models/") {
+                (
+                    "application/json",
+                    serde_json::json!({
+                        "sha": "rev1",
+                        "siblings": [
+                            {"rfilename": "config.json", "size": 2},
+                            {"rfilename": "tokenizer.json", "size": 2},
+                            {"rfilename": "model.safetensors", "size": 4}
+                        ]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                )
+            } else if path.ends_with("/model.safetensors") {
+                ("application/octet-stream", b"abcd".to_vec())
+            } else {
+                ("application/json", b"{}".to_vec())
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(hdr.as_bytes()).unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+    let rt = EnvFake {
+        cache: dir.join("hf"),
+        endpoint: Some(format!("http://{addr}")),
+    };
+    let args_vec = [
+        "--download-model",
+        "--model",
+        "qwen3-asr-1.7b",
+        "--precision",
+        "4bit",
+        "--format",
+        "json",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect::<Vec<_>>();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (code, logs) = capture(|| run(&args_vec, &|_| None, &rt, &mut out, &mut err));
+    aimd::log::set_level(Level::Info);
+    server.join().unwrap();
+    assert_eq!(code, 0, "{logs:?}");
+    let lines: Vec<serde_json::Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.first().unwrap()["event"], "start");
+    assert_eq!(lines.last().unwrap()["event"], "done");
 }

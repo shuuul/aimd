@@ -2,12 +2,26 @@
 //! `huggingface_hub` uses: `models--{org}--{name}/{refs,snapshots}`).
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{AimdError, Result, log_info};
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::http::{self, HttpError};
+
+/// Progress snapshot while resolving a Hugging Face repository snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DownloadProgress {
+    pub repo: String,
+    pub file: String,
+    pub file_index: usize,
+    pub file_count: usize,
+    pub file_bytes: u64,
+    pub file_total: u64,
+    pub bytes: u64,
+    pub total: u64,
+}
 
 /// Hub cache directory: `HF_HUB_CACHE` > `HF_HOME/hub` >
 /// `XDG_CACHE_HOME/huggingface/hub` > `~/.cache/huggingface/hub`.
@@ -123,11 +137,13 @@ fn wanted(name: &str) -> bool {
     !name.starts_with('.') && !name.ends_with(".md") && !name.contains("/.")
 }
 
-/// Download `repo_id`@main into the cache and return the snapshot path.
-pub fn download_snapshot(
+/// Download `repo_id`@main into the cache, invoking `on_progress` as files
+/// start, stream, and complete.
+pub fn download_snapshot_with_progress<F: FnMut(&DownloadProgress)>(
     cache: &Path,
     repo_id: &str,
     env: &dyn Fn(&str) -> Option<String>,
+    mut on_progress: F,
 ) -> Result<PathBuf> {
     let endpoint = env("HF_ENDPOINT")
         .filter(|v| !v.is_empty())
@@ -137,7 +153,7 @@ pub fn download_snapshot(
     if let Some(token) = env("HF_TOKEN").filter(|v| !v.is_empty()) {
         headers.push(("Authorization", format!("Bearer {token}")));
     }
-    let api = format!("{endpoint}/api/models/{repo_id}/revision/main");
+    let api = format!("{endpoint}/api/models/{repo_id}/revision/main?blobs=true");
     let info =
         http::get(&api, &headers, Duration::from_secs(60)).map_err(|e| http_err(repo_id, e))?;
     let info: Value = serde_json::from_slice(&info).map_err(|e| {
@@ -154,30 +170,50 @@ pub fn download_snapshot(
             ))
         })?
         .to_string();
-    let mut files: Vec<String> = info
+    let mut files: Vec<(String, Option<u64>)> = info
         .get("siblings")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|s| s.get("rfilename").and_then(Value::as_str))
-        .filter(|n| wanted(n))
-        .map(str::to_string)
+        .filter_map(|s| {
+            let name = s.get("rfilename").and_then(Value::as_str)?;
+            wanted(name).then(|| {
+                let size = s.get("size").and_then(Value::as_u64).or_else(|| {
+                    s.get("lfs")
+                        .and_then(|l| l.get("size"))
+                        .and_then(Value::as_u64)
+                });
+                (name.to_string(), size)
+            })
+        })
         .collect();
     // Configuration lands last, but cache hits also check weights and tokenizer:
     // other HF clients may have downloaded config.json before anything else.
-    files.sort_by_key(|n| n == "config.json");
+    files.sort_by_key(|(n, _)| n == "config.json");
     let root = cache.join(repo_folder(repo_id));
     let snapshot = root.join("snapshots").join(&sha);
     let io = |e: std::io::Error| {
         AimdError::backend_unavailable(format!("Cannot write model cache {}: {e}", root.display()))
     };
     std::fs::create_dir_all(&snapshot).map_err(io)?;
+    let file_count = files.len();
+    let mut completed_bytes: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    for (name, known_size) in &files {
+        let dest = snapshot.join(name);
+        if dest.is_file() {
+            let len = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+            completed_bytes += len;
+            total_bytes += len;
+        } else if let Some(sz) = known_size {
+            total_bytes += sz;
+        }
+    }
     log_info!(
-        "Downloading {repo_id} ({} files) to {}",
-        files.len(),
+        "Downloading {repo_id} ({file_count} files) to {}",
         cache.display()
     );
-    for name in &files {
+    for (idx, (name, known_size)) in files.iter().enumerate() {
         let dest = snapshot.join(name);
         if dest.is_file() {
             continue;
@@ -190,11 +226,61 @@ pub fn download_snapshot(
         let partial = PathBuf::from(partial);
         let url = format!("{endpoint}/{repo_id}/resolve/{sha}/{name}");
         log_info!("Downloading {name}");
-        http::download(&url, &headers, &partial, Duration::from_secs(3600)).map_err(|e| {
+        let file_index = idx + 1;
+        let mut added_total = 0u64;
+        let mut last_emit: Option<Instant> = None;
+        let written = http::download_with_progress(
+            &url,
+            &headers,
+            &partial,
+            Duration::from_secs(3600),
+            |downloaded, content_len| {
+                let file_total = known_size.or(content_len).unwrap_or(0);
+                if known_size.is_none() && file_total > added_total {
+                    total_bytes += file_total - added_total;
+                    added_total = file_total;
+                }
+                let should_emit =
+                    last_emit.is_none_or(|prev| prev.elapsed() >= Duration::from_millis(100));
+                if should_emit {
+                    last_emit = Some(Instant::now());
+                    let bytes = completed_bytes + downloaded;
+                    on_progress(&DownloadProgress {
+                        repo: repo_id.to_string(),
+                        file: name.clone(),
+                        file_index,
+                        file_count,
+                        file_bytes: downloaded,
+                        file_total,
+                        bytes,
+                        total: total_bytes.max(bytes),
+                    });
+                }
+            },
+        )
+        .map_err(|e| {
             let _ = std::fs::remove_file(&partial);
             http_err(repo_id, e)
         })?;
         std::fs::rename(&partial, &dest).map_err(io)?;
+        if let Some(ks) = known_size {
+            if written > *ks {
+                total_bytes += written - *ks;
+            }
+        } else if written > added_total {
+            total_bytes += written - added_total;
+        }
+        completed_bytes += written;
+        on_progress(&DownloadProgress {
+            repo: repo_id.to_string(),
+            file: name.clone(),
+            file_index,
+            file_count,
+            file_bytes: written,
+            file_total: known_size.unwrap_or(written).max(written),
+            bytes: completed_bytes,
+            total: total_bytes.max(completed_bytes),
+        });
     }
     if !complete_snapshot(&snapshot) {
         return Err(AimdError::backend_unavailable(format!(
@@ -209,7 +295,17 @@ pub fn download_snapshot(
 }
 
 /// Cached snapshot, else a download (refused when `HF_HUB_OFFLINE` is set).
+#[cfg(any(feature = "native", test))]
 pub fn resolve_checkpoint(repo_id: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf> {
+    resolve_checkpoint_with_progress(repo_id, env, |_| {})
+}
+
+/// Cached snapshot, else a download reporting snapshot download progress.
+pub fn resolve_checkpoint_with_progress<F: FnMut(&DownloadProgress)>(
+    repo_id: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    on_progress: F,
+) -> Result<PathBuf> {
     let cache = hub_cache_dir(env);
     if let Some(snapshot) = cached_snapshot(&cache, repo_id) {
         return Ok(snapshot);
@@ -220,7 +316,7 @@ pub fn resolve_checkpoint(repo_id: &str, env: &dyn Fn(&str) -> Option<String>) -
             cache.display()
         )));
     }
-    download_snapshot(&cache, repo_id, env)
+    download_snapshot_with_progress(&cache, repo_id, env, on_progress)
 }
 
 #[cfg(test)]
@@ -323,5 +419,84 @@ mod tests {
             cached_snapshot(&cache, "mlx-community/Tiny-4bit"),
             Some(snap)
         );
+    }
+
+    #[test]
+    fn download_snapshot_reports_progress_and_resumes_existing_files() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = crate::util::tempdir::TempDir::new(None, "aimd-hf-dl-test-").unwrap();
+        let cache = dir.path().to_path_buf();
+        let root = cache.join("models--mlx-community--Tiny-4bit");
+        let snap = root.join("snapshots/rev9");
+        std::fs::create_dir_all(&snap).unwrap();
+        // Pre-populate tokenizer.json (5 bytes) so only weights + config download.
+        std::fs::write(snap.join("tokenizer.json"), "{123").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (ct, body): (&str, Vec<u8>) = if path.contains("/api/models/") {
+                    assert!(path.ends_with("/revision/main?blobs=true"), "{path}");
+                    (
+                        "application/json",
+                        serde_json::json!({
+                            "sha": "rev9",
+                            "siblings": [
+                                {"rfilename": "tokenizer.json", "size": 4},
+                                {"rfilename": "model.safetensors", "lfs": {"size": 6}},
+                                {"rfilename": "config.json"}
+                            ]
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    )
+                } else if path.ends_with("/model.safetensors") {
+                    ("application/octet-stream", b"123456".to_vec())
+                } else if path.ends_with("/config.json") {
+                    ("application/json", b"{}".to_vec())
+                } else {
+                    panic!("unexpected path: {path}");
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(hdr.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+
+        let env = env_of(vec![
+            ("HF_HUB_CACHE", cache.to_string_lossy().into_owned()),
+            ("HF_ENDPOINT", format!("http://{addr}")),
+        ]);
+        let mut updates = Vec::new();
+        let got = resolve_checkpoint_with_progress("mlx-community/Tiny-4bit", &env, |p| {
+            updates.push(p.clone());
+        })
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(got, snap);
+        assert!(
+            updates
+                .iter()
+                .any(|p| p.file == "model.safetensors" && p.bytes >= 4 && p.total >= 10)
+        );
+        let last = updates.last().unwrap();
+        assert_eq!(last.file, "config.json");
+        assert_eq!(last.bytes, 12);
+        assert_eq!(last.total, 12);
     }
 }

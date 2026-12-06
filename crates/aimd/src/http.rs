@@ -1,7 +1,6 @@
 //! Small blocking HTTP helpers over `ureq` (remote backends, HF downloads),
 //! plus hand-written base64, multipart, and Python-`mimetypes` lookups.
 
-#[cfg(any(feature = "native", test))]
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -74,13 +73,13 @@ pub fn get(url: &str, headers: &[(&str, String)], timeout: Duration) -> Result<V
     finish(request.call())
 }
 
-/// GET streaming into `dest`.
-#[cfg(any(feature = "native", test))]
-pub fn download(
+/// GET streaming into `dest`, reporting `(bytes_written, content_length)`.
+pub fn download_with_progress<F: FnMut(u64, Option<u64>)>(
     url: &str,
     headers: &[(&str, String)],
     dest: &Path,
     timeout: Duration,
+    mut on_progress: F,
 ) -> Result<u64, HttpError> {
     let mut request = agent(timeout).get(url);
     for (k, v) in headers {
@@ -94,6 +93,12 @@ pub fn download(
         let body = response.body_mut().read_to_string().unwrap_or_default();
         return Err(HttpError::Status(status, body));
     }
+    let content_length = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    on_progress(0, content_length);
     let mut reader = response.body_mut().with_config().limit(u64::MAX).reader();
     let mut file = std::fs::File::create(dest).map_err(|e| HttpError::Transport(e.to_string()))?;
     let mut buf = vec![0u8; 1 << 20];
@@ -108,9 +113,11 @@ pub fn download(
         file.write_all(&buf[..n])
             .map_err(|e| HttpError::Transport(e.to_string()))?;
         total += n as u64;
+        on_progress(total, content_length);
     }
     file.flush()
         .map_err(|e| HttpError::Transport(e.to_string()))?;
+    on_progress(total, content_length.or(Some(total)));
     Ok(total)
 }
 
